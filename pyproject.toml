@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-cost-gateway"
+version = "0.1.0"
+description = "OpenAI-compatible LLM gateway with a learned cost-aware router, budgets, caching and failure handling"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Shravani Waghmare" }]
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "pydantic>=2.6",
+  "pyyaml>=6",
+  "numpy>=1.24",
+  "scikit-learn>=1.4",
+  "joblib>=1.3",
+  "google-genai>=1.0",
+  "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=1.30"]
+anthropic = ["anthropic>=0.30"]
+experiments = ["datasets>=2.19", "matplotlib>=3.8"]
+dev = ["pytest>=8", "ruff>=0.4", "httpx>=0.27"]
+
+[project.scripts]
+gw = "costgw.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501", "B905", "SIM108"]

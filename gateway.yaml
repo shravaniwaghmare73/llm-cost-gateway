@@ -1,0 +1,56 @@
+# Tiers the gateway can route to. Prices are list prices in USD per million tokens
+# (checked December 2026: ai.google.dev/pricing); on the free tier nothing is billed, and the
+# ledger records what the same traffic would have cost on a paid plan.
+#
+# The default pair is one model at two reasoning settings. Thinking tokens are billed as
+# output, so "deep" costs more per question, and the router decides when it is worth it.
+# Temperature stays at the provider default (Google advises against lowering it for Gemini 3 models).
+# Any provider/model can be used instead, e.g. a stronger model for "deep":
+#   deep: {provider: gemini, model: gemini-3.5-flash, price_per_mtok: {input: 1.50, output: 9.00}}
+
+tiers:
+  fast:
+    provider: gemini
+    model: gemini-3.5-flash-lite
+    params: {thinking_level: minimal}
+    price_per_mtok: {input: 0.30, output: 2.50}
+    rpm: 12
+    timeout_s: 60
+  deep:
+    provider: gemini
+    model: gemini-3.5-flash-lite
+    params: {thinking_level: high}
+    price_per_mtok: {input: 0.30, output: 2.50}
+    rpm: 12
+    timeout_s: 180
+
+# Where a request goes when its tier fails or its circuit is open
+fallback:
+  deep: [fast]
+  fast: []
+
+routing:
+  default: auto           # "auto" = learned router; or a tier name
+  router_path: models/router.joblib
+  without_router: fast    # tier for "auto" when no router has been trained yet
+
+budgets:
+  default_daily_usd: 1.00
+  mode: downgrade         # downgrade = over-budget keys go to the cheapest tier; reject = HTTP 429
+  keys: {}                # e.g. {team-a: 5.0}
+
+cache:
+  ttl_s: 86400
+
+retry:
+  max_attempts: 4
+  base_delay_s: 1.0
+  max_delay_s: 30.0
+
+breaker:
+  window: 20
+  min_calls: 5
+  failure_rate: 0.5
+  cooldown_s: 30
+
+ledger_path: data/ledger.sqlite
