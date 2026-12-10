@@ -35,6 +35,7 @@ class Config:
     fallback: dict[str, list[str]] = field(default_factory=dict)
     default_route: str = "auto"
     router_path: str = "models/router.joblib"
+    cascade_path: str = "models/cascade.joblib"
     without_router: str | None = None
     default_daily_usd: float = 1.0
     budget_mode: str = "downgrade"
@@ -63,8 +64,8 @@ class Config:
                     raise ValueError(f"fallback refers to unknown tier {d!r}")
         if self.budget_mode not in ("downgrade", "reject"):
             raise ValueError("budgets.mode must be 'downgrade' or 'reject'")
-        if self.default_route != "auto" and self.default_route not in self.tiers:
-            raise ValueError(f"routing.default must be 'auto' or a tier, not {self.default_route!r}")
+        if self.default_route not in ("auto", "cascade") and self.default_route not in self.tiers:
+            raise ValueError(f"routing.default must be 'auto', 'cascade' or a tier, not {self.default_route!r}")
         self.without_router = self.without_router or self.cheapest
         return self
 
@@ -93,6 +94,7 @@ def load_config(path: str | Path | None = None) -> Config:
         fallback={k: list(v or []) for k, v in (raw.get("fallback") or {}).items()},
         default_route=r.get("default", "auto"),
         router_path=r.get("router_path", "models/router.joblib"),
+        cascade_path=r.get("cascade_path", "models/cascade.joblib"),
         without_router=r.get("without_router"),
         default_daily_usd=float(b.get("default_daily_usd", 1.0)),
         budget_mode=b.get("mode", "downgrade"),

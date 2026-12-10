@@ -2,7 +2,7 @@
 
 An OpenAI-compatible LLM gateway that decides, request by request, whether a question is worth the expensive model, and keeps answering when a provider fails.
 
-Any OpenAI client can point at it unchanged. Send `model="auto"` and a learned router chooses the tier, or name a tier to pin it. Behind that one endpoint the gateway also handles:
+Any OpenAI client can point at it unchanged. Send `model="auto"` for a learned router that picks the tier before anything is spent, `model="cascade"` to let the cheap tier answer first and escalate only when that answer looks unreliable, or name a tier to pin it. Behind that one endpoint the gateway also handles:
 - daily budgets per API key;
 - an exact-match response cache;
 - per-model rate limits;
@@ -51,17 +51,66 @@ Each tier answers every question once, and the answers are graded automatically.
 - **APGR**, its average over all *c* (random routing scores 0.5), with a bootstrap 95% interval;
 - **CPT(p)**, the smallest `deep` share that recovers *p* of the gap, with the list-price cost at that point.
 
-The serving threshold is the one that recovers 90% of the gap out-of-fold.
+**Cascades.** A router has to decide from the prompt alone, before anything is spent. A cascade lets `fast` answer first and then decides from that answer whether to escalate. The signals are:
+- hedging and self-correction in the answer ("wait", "approximately", "let's check");
+- the length of the answer;
+- optionally, whether two independent `fast` samples disagree.
+
+Escalated requests pay for both tiers, and the cost curves include that.
+
+**Deployment rule.** The serving threshold is the one that recovers 90% of the gap out-of-fold. `gw train-router` refuses to save any router or cascade whose out-of-fold APGR is below 0.6, since one that cannot beat random would only add cost. Without a saved model, `model="auto"` uses the cheap tier.
 
 ### Results
 
-<!-- results go here after the benchmark run -->
+The run answered 194 questions with both tiers (80 GSM8K, 114 MMLU-Pro). It used `gemini-3.5-flash-lite` on the free tier, with list-price costs.
+
+| | `fast` (thinking minimal) | `deep` (thinking high) |
+|---|---|---|
+| Accuracy | 89.7% | 94.8% |
+| GSM8K / MMLU-Pro | 96.3% / 85.1% | 98.8% / 92.1% |
+| Output + thinking tokens per answer | 257 | 1,192 |
+| List-price cost for all 194 | $0.135 | $0.588 (4.4×) |
+
+`deep` never got a question wrong that `fast` got right. But only **10 of the 194 questions** (5%) needed it, and all of the 5.1-point gap comes from those 10.
+
+![routing curves](docs/routing_curve.png)
+
+| Policy | APGR [95% CI] | `deep` share for 50% / 80% / 95% of the gap | Cost at 80% of the gap, vs always `deep` |
+|---|---|---|---|
+| random | 0.57 [0.34, 0.80] | 19% / 83% / 97% | 85% |
+| prompt length | 0.67 [0.46, 0.85] | 22% / 44% / 94% | 66% |
+| router: `logreg` (TF-IDF + surface features) | 0.46 [0.26, 0.67] | 46% / 88% / 97% | 93% |
+| router: `knn` | 0.47 [0.29, 0.66] | 50% / 77% / 93% | 84% |
+| router: `surface` | 0.41 [0.20, 0.64] | 56% / 93% / 99% | 94% |
+| cascade: hedging in the `fast` answer | 0.71 [0.54, 0.84] | 25% / 34% / 90% | 86% |
+| cascade: learned answer signals | 0.45 [0.24, 0.66] | 58% / 88% / 100% | 118% |
+| oracle (hindsight) | 0.98 [0.96, 0.99] | 3% / 4% / 5% | 27% |
+
+What this shows:
+- **There is a lot to gain in principle.** Escalating just the right 5% would recover 95% of the gap for 28% of the always-`deep` cost.
+- **The prompt doesn't reveal those 5%.** None of the learned routers beats random routing; every confidence interval overlaps 0.5. With 10 positive examples there is too little to learn from, and these questions don't look harder than the ones `fast` gets right. Routing literature finds the same when the two models are close.
+- **The cheap answer itself is the better signal.** Hedging in `fast`'s answer is the strongest policy here (APGR 0.71; it reaches 80% of the gap with 34% escalations). Its interval still overlaps random, though. And because a cascade pays for both tiers when it escalates, it only saves money at low escalation rates.
+- **The deployment rule behaved as intended.** No model passed it, so `model="auto"` stays on `fast`. For this traffic that is the right call: 89.7% accuracy at 23% of the always-`deep` cost.
+
+The next experiment is set up but not run yet: `gw collect --tiers fast#2` adds a second `fast` answer to every question, and route-eval then scores self-consistency cascades. A larger set of harder questions would also give the routers more than 10 positive examples to learn from.
 
 ## Failure handling
 
 `gw chaos` replays the same open-loop traffic, 40 requests/s for 10 s, against a primary that fails 10% of calls and is completely down for the middle 4 seconds, with a slower healthy backup. Each scenario adds one protection: none, then retries, then retries + fallback, then retries + fallback + circuit breaker. It uses mock providers, so it runs offline in under a minute and costs nothing.
 
-<!-- chaos results go here -->
+![fault injection](docs/chaos.png)
+
+| Protection | Success | Success while primary is down | p95 latency | Calls to the failing primary |
+|---|---|---|---|---|
+| none | 55.2% | 0% | 81 ms | 400 |
+| retries | 61.5% | 3.8% | 274 ms | 738 |
+| retries + fallback | 100% | 100% | 381 ms | 738 |
+| retries + fallback + circuit breaker | 100% | 100% | 166 ms | 271 |
+
+What this shows:
+- **Retries alone barely help in an outage.** They add load to a provider that is already down: 738 calls instead of 400.
+- **Fallback is what keeps requests succeeding.** Every request succeeded with it.
+- **The circuit breaker adds the efficiency.** Once it opens, requests skip the dead provider and go straight to the backup. Calls to the primary drop by 63%, and p95 latency falls from 381 ms to 166 ms.
 
 ## Quick start
 
@@ -69,7 +118,7 @@ The serving threshold is the one that recovers 90% of the gap out-of-fold.
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev,experiments]"
 cp .env.example .env              # add GEMINI_API_KEY
-python -m pytest -q               # 34 offline tests
+python -m pytest -q               # offline tests, including the OpenAI SDK talking to the gateway
 gw check                          # one tiny request per tier
 gw serve                          # http://127.0.0.1:8000
 ```
@@ -89,8 +138,9 @@ The response carries a `gateway` block with the chosen tier, list-price cost, th
 ```bash
 gw benchmark          # 80 GSM8K + 120 MMLU-Pro questions -> data/benchmark.jsonl
 gw collect            # 400 requests; resumable, stops cleanly if the daily quota runs out
-gw route-eval         # -> results/routing.json, docs/routing_curve.png
-gw train-router       # -> models/router.joblib, used by `model="auto"` from then on
+gw route-eval         # routers and cascades -> results/routing.json, docs/routing_curve.png
+gw train-router       # the best one, if it beats --min-apgr -> models/router.joblib or models/cascade.joblib
+gw collect --tiers fast#2   # optional: a second cheap answer per question, enables self-consistency cascades
 gw chaos              # -> results/chaos.json, docs/chaos.png
 ```
 
@@ -114,7 +164,7 @@ src/costgw/
   resilience.py   token bucket, circuit breaker, retry with backoff and jitter
   store.py        SQLite ledger, daily spend, response cache
   gateway.py      the request path; Prometheus metrics
-  routing.py      router models, routing curves, APGR / CPT, bootstrap intervals
+  routing.py      routers and cascades, routing curves, APGR / CPT, bootstrap intervals
   benchmark.py    GSM8K + MMLU-Pro sampling and answer grading
   experiments.py  collection, router evaluation, router training, plots
   chaos.py        fault-injection scenarios
@@ -124,7 +174,8 @@ src/costgw/
 
 ## Limitations
 
-- The router is trained on 200 questions from two benchmarks. It learns what makes *these* questions hard for *this* model pair, and should be retrained on real traffic before it is trusted elsewhere.
+- 194 questions with 10 positive examples is too few to train or separate routers with confidence. The intervals above are wide, and the conclusions are about this model pair on these benchmarks.
+- Any router or cascade learns what makes *these* questions hard for *this* model pair, so it should be retrained on real traffic before it is trusted elsewhere.
 - Correctness is checked automatically, which only works for questions with one right answer. Open-ended requests would need a judge model.
 
 ## Licence

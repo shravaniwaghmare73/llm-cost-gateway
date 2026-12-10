@@ -14,13 +14,17 @@ from .benchmark import grade
 from .gateway import AllTiersFailed, Gateway
 from .providers import QuotaExhausted
 from .routing import (
+    LearnedCascade,
     LearnedRouter,
+    answer_features,
     apgr,
     bootstrap_apgr,
     cpt,
     labels,
+    make_cascade_model,
     make_pipeline,
     oracle_scores,
+    out_of_fold_feature_scores,
     out_of_fold_scores,
     routing_curve,
 )
@@ -32,6 +36,7 @@ def read_jsonl(path: Path) -> list[dict]:
 
 def collect(gw: Gateway, items: list[dict], tiers: list[str], out: Path, workers: int = 3, log=print) -> dict:
     """Answer every item with every tier (no fallback, no cache, no budget), appending to `out`.
+    A tier written as "fast#2" is a second, independent answer from "fast" (for self-consistency).
     Rows already in `out` are skipped, so the command can be re-run after a quota stop."""
     done = {(r["id"], r["tier"]) for r in read_jsonl(out)}
     todo = [(it, t) for it in items for t in tiers if (it["id"], t) not in done]
@@ -45,7 +50,7 @@ def collect(gw: Gateway, items: list[dict], tiers: list[str], out: Path, workers
         if stop.is_set():
             return
         try:
-            r = gw.complete([{"role": "user", "content": it["prompt"]}], route=tier, api_key="benchmark",
+            r = gw.complete([{"role": "user", "content": it["prompt"]}], route=tier.split("#")[0], api_key="benchmark",
                             use_cache=False, fallback=False, enforce_budget=False)  # fmt: skip
         except AllTiersFailed as e:
             if isinstance(e.__cause__, QuotaExhausted) or "quota" in str(e):
@@ -87,20 +92,37 @@ def table(items: list[dict], rows: list[dict], weak: str, strong: str) -> dict:
         "fast_tokens": get(weak, "output_tokens") + get(weak, "thinking_tokens"),
         "deep_tokens": get(strong, "output_tokens") + get(strong, "thinking_tokens"),
         "fast_latency": get(weak, "latency_ms"), "deep_latency": get(strong, "latency_ms"),
+        "fast_text": [by[(it["id"], weak)].get("text", "") for it in keep],
+        # a second cheap sample, when every kept question has one
+        "fast2_text": [by[(it["id"], weak + "#2")].get("text", "") for it in keep] if all((it["id"], weak + "#2") in by for it in keep) else None,
+        "fast2_cost": np.array([by[(it["id"], weak + "#2")]["cost_usd"] for it in keep]) if all((it["id"], weak + "#2") in by for it in keep) else None,
     }  # fmt: skip
+
+
+def cascade_costs(t: dict, samples: int) -> dict:
+    """A cascade pays the cheap tier on every request (twice with self-consistency) and the
+    expensive tier on top for escalated ones."""
+    cheap = t["fast_cost"] + (t["fast2_cost"] if samples == 2 else 0)
+    return {**t, "fast_cost": cheap, "deep_cost": cheap + t["deep_cost"], "all_deep_cost": t["deep_cost"].sum()}
 
 
 def summarise(name: str, scores, t: dict, seed: int = 0) -> dict:
     args = (scores, t["fast_ok"], t["deep_ok"], t["fast_cost"], t["deep_cost"])
     c = routing_curve(*args, seed=seed)
     lo, hi = bootstrap_apgr(*args, n=500, seed=seed)
-    out = {"router": name, "apgr": round(apgr(c), 4), "apgr_ci95": [round(lo, 4), round(hi, 4)]}
+    out = {
+        "router": name,
+        "type": "cascade" if "all_deep_cost" in t else "router",
+        "apgr": round(apgr(c), 4),
+        "apgr_ci95": [round(lo, 4), round(hi, 4)],
+    }
     for p in (0.5, 0.8, 0.95):
         share = cpt(c, p)
         out[f"cpt{int(p * 100)}"] = None if np.isnan(share) else round(share, 2)
         if not np.isnan(share):
             k = int(round(share * 100))
-            out[f"cost_at_cpt{int(p * 100)}_vs_all_deep"] = round(float(c["cost"][k] / max(t["deep_cost"].sum(), 1e-12)), 3)
+            ref = t.get("all_deep_cost", t["deep_cost"].sum())
+            out[f"cost_at_cpt{int(p * 100)}_vs_all_deep"] = round(float(c["cost"][k] / max(ref, 1e-12)), 3)
     out["curve"] = {k: [round(float(x), 5) for x in c[k]] for k in ("share", "accuracy", "cost", "pgr")}
     return out
 
@@ -137,7 +159,45 @@ def evaluate_routers(
     for kind in kinds:
         report["routers"].append(summarise(kind, out_of_fold_scores(t["texts"], y, kind, seed=seed), t, seed))
     report["routers"].append(summarise("oracle (hindsight)", oracle_scores(t["fast_ok"], t["deep_ok"]), t, seed))
+
+    # cascades: the cheap answer is already there when the decision is made
+    c1 = cascade_costs(t, 1)
+    X1 = answer_features(t["texts"], t["fast_text"])
+    hedges = X1[:, 0] + 1e-3 * X1[:, 2]  # hedge count, ties broken by answer length
+    report["routers"].append(summarise("cascade: hedging", hedges, c1, seed))
+    report["routers"].append(summarise("cascade: answer signals", out_of_fold_feature_scores(X1, y, seed=seed), c1, seed))
+    if t["fast2_text"] is not None:
+        c2 = cascade_costs(t, 2)
+        X2 = answer_features(t["texts"], t["fast_text"], t["fast2_text"])
+        report["self_consistency_disagreement_rate"] = round(float(X2[:, 6].mean()), 4)
+        report["routers"].append(summarise("cascade: two samples disagree", X2[:, 6] + 1e-3 * hedges, c2, seed))
+        report["routers"].append(summarise("cascade: answer signals + agreement", out_of_fold_feature_scores(X2, y, seed=seed), c2, seed))
     return report
+
+
+def _threshold(fitted: np.ndarray, share: float) -> float:
+    ranked = np.sort(fitted)[::-1]
+    k = int(round(share * len(ranked)))  # send the top k to the strong tier: cut halfway between ranks k and k+1
+    return float("inf") if k == 0 else float(ranked[-1]) if k >= len(ranked) else float((ranked[k - 1] + ranked[k]) / 2)
+
+
+def train_cascade(items, rows, weak: str, strong: str, samples: int, target_pgr: float, out: Path, seed: int = 0) -> LearnedCascade:
+    t = table(items, rows, weak, strong)
+    if samples == 2 and t["fast2_text"] is None:
+        raise SystemExit(f"no second '{weak}' sample for every question: run `gw collect --tiers {weak}#2` first, or use --samples 1")
+    y = labels(t["fast_ok"], t["deep_ok"])
+    X = answer_features(t["texts"], t["fast_text"], t["fast2_text"] if samples == 2 else None)
+    oof = out_of_fold_feature_scores(X, y, seed=seed)
+    c = cascade_costs(t, samples)
+    curve = routing_curve(oof, c["fast_ok"], c["deep_ok"], c["fast_cost"], c["deep_cost"], seed=seed)
+    share = cpt(curve, target_pgr)
+    share = 0.5 if np.isnan(share) else share
+    model = make_cascade_model(seed).fit(X, y)
+    casc = LearnedCascade(model, weak, strong, _threshold(model.predict_proba(X)[:, 1], share), samples,
+                          meta={"target_pgr": target_pgr, "expected_escalation_share": share, "oof_apgr": round(apgr(curve), 4), "questions": len(y)})  # fmt: skip
+    if out is not None:
+        casc.save(out)
+    return casc
 
 
 def train_router(
@@ -154,12 +214,10 @@ def train_router(
         share = 0.5
     pipe = make_pipeline(kind, seed).fit(t["texts"], y)
     fitted = pipe.predict_proba(t["texts"])[:, 1]
-    ranked = np.sort(fitted)[::-1]
-    k = int(round(share * len(ranked)))  # send the top k to the strong tier: cut halfway between ranks k and k+1
-    threshold = float("inf") if k == 0 else float(ranked[-1]) if k >= len(ranked) else float((ranked[k - 1] + ranked[k]) / 2)
-    router = LearnedRouter(kind, pipe, strong=strong, weak=weak, threshold=threshold,
+    router = LearnedRouter(kind, pipe, strong=strong, weak=weak, threshold=_threshold(fitted, share),
                            meta={"target_pgr": target_pgr, "expected_strong_share": share, "oof_apgr": round(apgr(curve), 4), "questions": len(y)})  # fmt: skip
-    router.save(out)
+    if out is not None:
+        router.save(out)
     return router
 
 
@@ -171,9 +229,11 @@ def plot_routing(report: dict, path: Path) -> None:
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.6))
     styles = {"random": ("#9aa0a6", "--"), "prompt length": ("#b48a3c", ":"), "oracle (hindsight)": ("#444", "-.")}
-    palette = iter(["#1a73e8", "#d93025", "#188038", "#9334e6"])
+    from itertools import cycle
+
+    palette = cycle(["#1a73e8", "#d93025", "#188038", "#9334e6", "#e37400", "#007b83"])
     for r in report["routers"]:
-        color, ls = styles[r["router"]] if r["router"] in styles else (next(palette), "-")
+        color, ls = styles[r["router"]] if r["router"] in styles else (next(palette), "-" if r.get("type") != "cascade" else (0, (5, 2)))
         c = r["curve"]
         label = f"{r['router']} (APGR {r['apgr']:.2f})"
         axes[0].plot(np.array(c["share"]) * 100, np.array(c["accuracy"]) * 100, color=color, ls=ls, lw=2, label=label)

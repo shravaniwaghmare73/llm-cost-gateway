@@ -1,5 +1,6 @@
 """OpenAI-compatible HTTP API. Point any OpenAI client at http://localhost:8000/v1 and use
-model="auto" (routed), or a tier name to pin the tier."""
+model="auto" (routed before answering), model="cascade" (cheap answer first, escalated when it
+looks unreliable), or a tier name to pin the tier."""
 
 from __future__ import annotations
 
@@ -74,7 +75,7 @@ def create_app(gateway: Gateway) -> FastAPI:
     @app.get("/v1/models")
     async def models(request: Request):
         gw: Gateway = request.app.state.gateway
-        ids = ["auto", *gw.cfg.tiers]
+        ids = ["auto", "cascade", *gw.cfg.tiers]
         return {"object": "list", "data": [{"id": i, "object": "model", "owned_by": "llm-cost-gateway"} for i in ids]}
 
     @app.get("/v1/usage")

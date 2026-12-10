@@ -5,8 +5,9 @@ gw serve                      OpenAI-compatible API on http://localhost:8000/v1
 gw ask "question" [--route auto|fast|deep]
 gw benchmark                  sample GSM8K + MMLU-Pro questions -> data/benchmark.jsonl
 gw collect                    answer every question with every tier -> data/answers.jsonl (resumable)
+gw collect --tiers fast#2     a second, independent cheap answer per question (for self-consistency cascades)
 gw route-eval                 cross-validated routers vs baselines -> results/routing.json, docs/routing_curve.png
-gw train-router               fit the serving router -> models/router.joblib
+gw train-router               fit the best router or cascade -> models/router.joblib or models/cascade.joblib
 gw chaos                      offline fault-injection test -> results/chaos.json, docs/chaos.png
 gw usage [--key K]            spend and requests from the ledger
 """
@@ -114,19 +115,37 @@ def cmd_route_eval(a):
 def cmd_train_router(a):
     from .benchmark import load
     from .config import load_config
-    from .experiments import read_jsonl, train_router
+    from .experiments import read_jsonl, train_cascade, train_router
 
     cfg = load_config(a.config)
     weak, strong = _pair(cfg, a)
     kind = a.kind
     if kind == "best":
-        rep = json.loads(Path("results/routing.json").read_text()) if Path("results/routing.json").exists() else None
-        if rep is None:
-            raise SystemExit("run `gw route-eval` first, or pass --kind logreg|knn|surface")
-        learned = [r for r in rep["routers"] if r["router"] in ("logreg", "knn", "surface")]
-        kind = max(learned, key=lambda r: r["apgr"])["router"]
-    r = train_router(load(BENCH), read_jsonl(ANSWERS), weak, strong, kind, a.target_pgr, Path(cfg.router_path), seed=a.seed)
-    print(f"saved {cfg.router_path}: {kind}, threshold {r.threshold:.3f}, {json.dumps(r.meta)}")
+        rp = Path("results/routing.json")
+        if not rp.exists():
+            raise SystemExit("run `gw route-eval` first, or pass --kind")
+        names = {"logreg": "logreg", "knn": "knn", "surface": "surface", "cascade: answer signals": "cascade",
+                 "cascade: answer signals + agreement": "cascade2"}  # fmt: skip
+        learned = [r for r in json.loads(rp.read_text())["routers"] if r["router"] in names]
+        kind = names[max(learned, key=lambda r: r["apgr"])["router"]]
+        print(f"best learned option by out-of-fold APGR: {kind}")
+    items, rows = load(BENCH), read_jsonl(ANSWERS)
+    if kind in ("cascade", "cascade2"):
+        model, path = (
+            train_cascade(items, rows, weak, strong, 2 if kind == "cascade2" else a.samples, a.target_pgr, None, seed=a.seed),
+            cfg.cascade_path,
+        )
+        use = 'model="cascade"'
+    else:
+        model, path = train_router(items, rows, weak, strong, kind, a.target_pgr, None, seed=a.seed), cfg.router_path
+        use = 'model="auto"'
+    oof = model.meta["oof_apgr"]
+    if oof < a.min_apgr and not a.force:
+        print(f"NOT saved: out-of-fold APGR {oof:.3f} is below --min-apgr {a.min_apgr} (random routing scores about 0.5). "
+              f"A model that cannot beat random would only add cost; pass --force to save it anyway.")  # fmt: skip
+        return
+    model.save(path)
+    print(f"saved {path} ({kind}, threshold {model.threshold:.3f}): used for {use}. {json.dumps(model.meta)}")
 
 
 def cmd_chaos(a):
@@ -176,7 +195,15 @@ def main(argv=None):
         s.add_argument("--strong")
         s.add_argument("--seed", type=int, default=0)
         if name == "train-router":
-            s.add_argument("--kind", default="best", choices=["best", "logreg", "knn", "surface"])
+            s.add_argument(
+                "--kind",
+                default="best",
+                choices=["best", "logreg", "knn", "surface", "cascade", "cascade2"],
+                help="cascade2 = cascade with a second cheap sample (self-consistency)",
+            )
+            s.add_argument("--samples", type=int, default=1, choices=[1, 2], help="cheap samples per request for --kind cascade")
+            s.add_argument("--min-apgr", type=float, default=0.6, help="refuse to save a model that does not beat this out-of-fold APGR")
+            s.add_argument("--force", action="store_true")
             s.add_argument("--target-pgr", type=float, default=0.9, help="share of the accuracy gap to recover")
         s.set_defaults(fn=fn)
     s = sub.add_parser("chaos")

@@ -169,7 +169,7 @@ def test_openai_compatible_api(tmp_path):
     assert client.post("/v1/chat/completions", json=body, headers={"x-api-key": "broke"}).status_code == 429
     assert client.post("/v1/chat/completions", json={"model": "auto", "messages": []}).status_code == 422
     assert client.get("/v1/usage", params={"key": "team-a"}).json()["requests"] == 1
-    assert {m["id"] for m in client.get("/v1/models").json()["data"]} == {"auto", "fast", "deep"}
+    assert {m["id"] for m in client.get("/v1/models").json()["data"]} == {"auto", "cascade", "fast", "deep"}
     assert client.get("/health").json()["tiers"]["deep"]["circuit"] == "closed"
     assert "gateway_cost_usd_total" in client.get("/metrics").text
 
@@ -228,3 +228,139 @@ def test_cli_route_eval_and_train(tmp_path, monkeypatch):
     assert gw.router is not None
     assert gw.complete([{"role": "user", "content": "a long multi step word problem with several numbers 12 34 56 7"}]).tier == "deep"
     assert gw.complete([{"role": "user", "content": "short sum 3"}]).tier == "fast"
+
+
+# --- cascades ----------------------------------------------------------------------------
+
+
+def _cascade_data(n=120, seed=3, second=True):
+    """Hard questions: the cheap tier hedges and is wrong, and its two samples disagree."""
+    rng = np.random.default_rng(seed)
+    items, rows = [], []
+    for i in range(n):
+        hard = bool(rng.random() < 0.25)
+        items.append(
+            {"id": str(i), "source": "gsm8k", "category": "math", "gold": "1", "prompt": f"question {i} about {rng.choice(['a', 'b'])}"}
+        )
+        fast = "Wait, let's check. Approximately this.\nAnswer: 7" if hard else "Easy.\nAnswer: 1"
+        rows.append(
+            {
+                "id": str(i),
+                "tier": "fast",
+                "correct": not hard,
+                "cost_usd": 1.0,
+                "output_tokens": 3,
+                "thinking_tokens": 0,
+                "latency_ms": 5,
+                "text": fast,
+            }
+        )
+        rows.append(
+            {
+                "id": str(i),
+                "tier": "deep",
+                "correct": True,
+                "cost_usd": 6.0,
+                "output_tokens": 3,
+                "thinking_tokens": 40,
+                "latency_ms": 9,
+                "text": "Answer: 1",
+            }
+        )
+        if second:
+            rows.append({"id": str(i), "tier": "fast#2", "correct": not hard, "cost_usd": 1.0, "output_tokens": 3, "thinking_tokens": 0, "latency_ms": 5,
+                         "text": "Answer: 9" if hard else "Answer: 1"})  # fmt: skip
+    return items, rows
+
+
+def test_cascade_evaluation_costs_and_signals():
+    items, rows = _cascade_data()
+    rep = evaluate_routers(items, rows, "fast", "deep", kinds=("surface",))
+    by = {r["router"]: r for r in rep["routers"]}
+    assert by["cascade: hedging"]["type"] == "cascade" and by["logreg" if "logreg" in by else "surface"]["type"] == "router"
+    assert by["cascade: hedging"]["apgr"] > 0.8 and by["cascade: two samples disagree"]["apgr"] > 0.8
+    c1, c2 = by["cascade: hedging"]["curve"]["cost"], by["cascade: two samples disagree"]["curve"]["cost"]
+    assert c1[0] == pytest.approx(120.0) and c1[-1] == pytest.approx(120.0 + 720.0)  # cheap always, expensive on top
+    assert c2[0] == pytest.approx(240.0)  # two cheap samples
+    assert rep["self_consistency_disagreement_rate"] > 0.1
+    assert "cascade: two samples disagree" not in {
+        r["router"] for r in evaluate_routers(*_cascade_data(second=False), "fast", "deep", kinds=())["routers"]
+    }
+
+
+def test_gateway_cascade_route(tmp_path):
+    from costgw.experiments import train_cascade
+    from costgw.routing import LearnedCascade
+
+    items, rows = _cascade_data()
+    casc = train_cascade(items, rows, "fast", "deep", 2, 1.0, tmp_path / "cascade.joblib")
+    assert isinstance(LearnedCascade.load(tmp_path / "cascade.joblib"), LearnedCascade)
+    cfg = load_config(
+        _mock_cfg(tmp_path, routing={"cascade_path": str(tmp_path / "cascade.joblib"), "router_path": str(tmp_path / "none.joblib")})
+    )
+    calls = {"small": 0, "big": 0}
+
+    def answer(model, messages, params):
+        calls[model] += 1
+        if model == "big":
+            return "Answer: 1"
+        hard = "hard" in messages[-1]["content"]
+        return ("Wait, let's check. Approximately.\nAnswer: " + ("7" if calls["small"] % 2 else "9")) if hard else "Easy.\nAnswer: 1"
+
+    gw = Gateway(cfg, providers={"mock": MockProvider(answer=answer)}, store=Store(":memory:"))
+    assert gw.cascade is not None and gw.health()["cascade"]["samples"] == 2
+    easy = gw.complete([{"role": "user", "content": "an easy one"}], route="cascade")
+    assert easy.tier == "fast" and "kept" in easy.reason and calls == {"small": 2, "big": 0}
+    hard = gw.complete([{"role": "user", "content": "a hard one"}], route="cascade", use_cache=False)
+    assert hard.tier == "deep" and "escalated" in hard.reason and calls["big"] == 1
+    assert hard.cost_usd > 0
+    assert casc.meta["expected_escalation_share"] <= 0.5
+
+
+def test_train_router_refuses_a_model_that_cannot_beat_random(tmp_path, monkeypatch, capsys):
+    from costgw.cli import main
+
+    cfgp = _mock_cfg(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    rng = np.random.default_rng(1)
+    (tmp_path / "data").mkdir()
+    items = [
+        {
+            "id": str(i),
+            "source": "gsm8k",
+            "category": "math",
+            "gold": "1",
+            "prompt": f"question number {i} about {rng.choice(['apples', 'pears'])}",
+        }
+        for i in range(80)
+    ]
+    rows = []
+    for it in items:  # who needs the strong tier is pure noise
+        rows.append(
+            {
+                "id": it["id"],
+                "tier": "fast",
+                "correct": bool(rng.random() < 0.8),
+                "cost_usd": 1.0,
+                "output_tokens": 1,
+                "thinking_tokens": 0,
+                "latency_ms": 1,
+                "text": "Answer: 1",
+            }
+        )
+        rows.append(
+            {
+                "id": it["id"],
+                "tier": "deep",
+                "correct": True,
+                "cost_usd": 5.0,
+                "output_tokens": 1,
+                "thinking_tokens": 0,
+                "latency_ms": 1,
+                "text": "Answer: 1",
+            }
+        )
+    (tmp_path / "data/benchmark.jsonl").write_text("".join(json.dumps(x) + "\n" for x in items))
+    (tmp_path / "data/answers.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    main(["--config", str(cfgp), "train-router", "--kind", "logreg"])
+    assert "NOT saved" in capsys.readouterr().out and not (tmp_path / "router.joblib").exists()

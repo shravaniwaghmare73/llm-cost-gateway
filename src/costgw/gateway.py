@@ -105,6 +105,7 @@ class Gateway:
         self.providers = providers if providers is not None else build_providers({t.provider for t in cfg.tiers.values()})
         self.store = store or Store(cfg.ledger_path)
         self.router = self._load_router() if router is None else (router or None)  # router=False: never route
+        self.cascade = self._load_cascade() if router is None else None
         self.sleep = sleep
         self.policy = RetryPolicy(cfg.max_attempts, cfg.base_delay_s, cfg.max_delay_s)
         self.rng = random.Random(seed)
@@ -128,9 +129,16 @@ class Gateway:
 
         return LearnedRouter.load(p)
 
+    def _load_cascade(self):
+        p = Path(self.cfg.cascade_path)
+        if not p.exists():
+            return None
+        from .routing import LearnedCascade
+
+        return LearnedCascade.load(p)
+
     # -- routing ---------------------------------------------------------------------------
     def choose(self, messages: list[dict], route: str) -> tuple[str, str]:
-        route = self.cfg.default_route if route in (None, "", "default") else route
         if route != "auto":
             if route not in self.cfg.tiers:
                 raise UnknownRoute(f"unknown tier {route!r}; known: auto, {', '.join(self.cfg.tiers)}")
@@ -147,6 +155,9 @@ class Gateway:
     # -- the request path ------------------------------------------------------------------
     def complete(self, messages: list[dict], route: str = "auto", api_key: str = "anonymous", use_cache: bool = True,
                  fallback: bool = True, enforce_budget: bool = True) -> Result:  # fmt: skip
+        route = self.cfg.default_route if route in (None, "", "default") else route
+        if route == "cascade":
+            return self._cascade(messages, api_key, use_cache, enforce_budget)
         t0 = time.monotonic()
         tier_name, reason = self.choose(messages, route)
         requested = route or "auto"
@@ -205,6 +216,29 @@ class Gateway:
         self.metrics.observe(chain[0], "failed")
         raise AllTiersFailed(f"no tier could serve the request ({'; '.join(skipped)})") from last_err
 
+    def _cascade(self, messages: list[dict], api_key: str, use_cache: bool, enforce_budget: bool) -> Result:
+        """Cheap tier first; escalate when its answer looks unreliable. Each call is logged on its own;
+        the returned cost is the total."""
+        c = self.cascade
+        if c is None:
+            raise UnknownRoute("no cascade trained: run `gw train-router --kind cascade`")
+        first = self.complete(messages, route=c.weak, api_key=api_key, use_cache=use_cache, enforce_budget=enforce_budget)
+        second = None
+        if c.samples == 2:  # an independent second sample: never from the cache
+            second = self.complete(messages, route=c.weak, api_key=api_key, use_cache=False, enforce_budget=enforce_budget)
+        p = c.score(last_user_text(messages), first.text, second.text if second else None)
+        spent = first.cost_usd + (second.cost_usd if second else 0.0)
+        if p < c.threshold:
+            first.cost_usd, first.route = spent, "cascade"
+            first.reason = f"cascade: kept {c.weak} answer, p(needs {c.strong})={p:.2f} < {c.threshold:.2f}"
+            return first
+        final = self.complete(messages, route=c.strong, api_key=api_key, use_cache=use_cache, enforce_budget=enforce_budget)
+        final.cost_usd += spent
+        final.latency_ms += first.latency_ms + (second.latency_ms if second else 0.0)
+        final.route, final.fallback_from = "cascade", None
+        final.reason = f"cascade: escalated, p(needs {c.strong})={p:.2f} >= {c.threshold:.2f}"
+        return final
+
     def _call(self, tier: Tier, messages: list[dict], breaker: CircuitBreaker) -> tuple[Completion, int]:
         provider = self.providers[tier.provider]
         state = {"n": 0}
@@ -234,6 +268,14 @@ class Gateway:
                 n: {"model": t.model, "circuit": self.breakers[n].state, "quota_exhausted": t.quota_key in self.exhausted}
                 for n, t in self.cfg.tiers.items()
             },  # fmt: skip
+            "cascade": None
+            if self.cascade is None
+            else {
+                "weak": self.cascade.weak,
+                "strong": self.cascade.strong,
+                "samples": self.cascade.samples,
+                "threshold": round(self.cascade.threshold, 4),
+            },
             "router": None
             if self.router is None
             else {

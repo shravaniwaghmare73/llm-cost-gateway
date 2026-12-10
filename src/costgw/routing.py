@@ -150,3 +150,94 @@ def bootstrap_apgr(scores, fast_ok, deep_ok, fast_cost, deep_cost, n: int = 1000
     if not vals:
         return float("nan"), float("nan")
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+
+# --- cascades: decide after the cheap tier has answered ---------------------------------------
+#
+# A prompt-only router must guess difficulty before anything is spent. A cascade lets the cheap
+# tier answer first and escalates only when that answer looks unreliable, paying for both tiers
+# on escalated requests. Signals come from the cheap answer itself: hedging and self-correction
+# ("wait", "approximately", "let's check"), length, and, optionally, disagreement between two
+# independent cheap samples (self-consistency).
+
+_HEDGE = re.compile(
+    r"\b(?:wait|actually|approximately|approx|roughly|assum\w*|usually|likely|probably|perhaps|hmm|however|"
+    r"re-?evaluat\w*|re-?check\w*|closest|nearest|standard textbook|let'?s (?:check|test|select|re\w*|try|look|assume))\b",
+    re.I,
+)
+_FINAL = re.compile(r"answer\s*(?:is)?\s*[:：]\s*(.+)", re.I)
+
+
+def final_answer(text: str) -> str:
+    """The answer a reply commits to: what follows its last 'Answer:', else its last line, normalised."""
+    hits = _FINAL.findall(text.replace("**", ""))
+    raw = hits[-1] if hits else (text.strip().splitlines() or [""])[-1]
+    raw = raw.strip().lower().replace(",", "").replace("$", "")
+    m = re.fullmatch(r"\(?([a-j])\)?[.)]?", raw)
+    if m:
+        return m.group(1)
+    n = re.findall(r"-?\d+(?:\.\d+)?", raw)
+    if n:
+        return str(float(n[0]))
+    return re.sub(r"[^a-z0-9 ]+", "", raw).strip()
+
+
+def answer_features(prompts, answers, second=None) -> np.ndarray:
+    """Per request: hedges, hedge rate, answer length, prompt length, multiple-choice, has a committed
+    answer line, and (with a second cheap sample) whether the two samples disagree."""
+    rows = []
+    for k, (p, a) in enumerate(zip(prompts, answers)):
+        words = max(len(a.split()), 1)
+        h = len(_HEDGE.findall(a))
+        disagree = float(final_answer(a) != final_answer(second[k])) if second is not None else 0.0
+        rows.append([
+            np.log1p(h), h / words, np.log1p(words), np.log1p(len(p.split())), float(len(_OPTION.findall(p)) > 1),
+            float(bool(_FINAL.search(a))), disagree,
+        ])  # fmt: skip
+    return np.asarray(rows, dtype=float)
+
+
+def make_cascade_model(seed: int = 0):
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    return make_pipeline(StandardScaler(), LogisticRegression(C=0.5, class_weight="balanced", max_iter=2000, random_state=seed))
+
+
+def out_of_fold_feature_scores(X: np.ndarray, y: np.ndarray, folds: int = 5, seed: int = 0) -> np.ndarray:
+    from sklearn.model_selection import KFold, StratifiedKFold
+
+    y = np.asarray(y)
+    k = min(folds, int(y.sum()), int(len(y) - y.sum()))
+    splitter = StratifiedKFold(k, shuffle=True, random_state=seed) if k >= 2 else KFold(folds, shuffle=True, random_state=seed)
+    out = np.zeros(len(y))
+    for tr, te in splitter.split(X, y):
+        if y[tr].min() == y[tr].max():
+            out[te] = y[tr].mean()
+            continue
+        out[te] = make_cascade_model(seed).fit(X[tr], y[tr]).predict_proba(X[te])[:, 1]
+    return out
+
+
+@dataclass
+class LearnedCascade:
+    model: object
+    weak: str
+    strong: str
+    threshold: float
+    samples: int = 1  # 2 = draw a second cheap answer and use disagreement
+    meta: dict | None = None
+    kind: str = "cascade"
+
+    def score(self, prompt: str, answer: str, second: str | None = None) -> float:
+        X = answer_features([prompt], [answer], [second] if second is not None else None)
+        return float(self.model.predict_proba(X)[:, 1][0])
+
+    def save(self, path: str | Path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self, path)
+
+    @staticmethod
+    def load(path: str | Path) -> LearnedCascade:
+        return joblib.load(path)
