@@ -1,0 +1,192 @@
+{
+ "duration_s": 10.0,
+ "rate_per_s": 40.0,
+ "outage_s": [
+  3.0,
+  7.0
+ ],
+ "primary_error_rate": 0.1,
+ "scenarios": [
+  {
+   "scenario": "no protection",
+   "requests": 400,
+   "success_rate": 0.5525,
+   "success_rate_during_outage": 0.0,
+   "p50_ms": 36.2,
+   "p95_ms": 81.2,
+   "p99_ms": 86.5,
+   "primary_calls": 400,
+   "backup_calls": 0,
+   "served_by_backup": 0,
+   "breaker_transitions": [],
+   "timeline_bin_s": 0.5,
+   "timeline_success": [
+    1.0,
+    0.9,
+    0.95,
+    0.85,
+    0.9,
+    0.95,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.95,
+    0.95,
+    0.8,
+    0.95,
+    0.9,
+    0.95
+   ]
+  },
+  {
+   "scenario": "retries",
+   "requests": 400,
+   "success_rate": 0.615,
+   "success_rate_during_outage": 0.0375,
+   "p50_ms": 79.7,
+   "p95_ms": 274.5,
+   "p99_ms": 320.8,
+   "primary_calls": 738,
+   "backup_calls": 0,
+   "served_by_backup": 0,
+   "breaker_transitions": [],
+   "timeline_bin_s": 0.5,
+   "timeline_success": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.3,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "scenario": "retries + fallback",
+   "requests": 400,
+   "success_rate": 1.0,
+   "success_rate_during_outage": 1.0,
+   "p50_ms": 81.0,
+   "p95_ms": 381.2,
+   "p99_ms": 428.3,
+   "primary_calls": 738,
+   "backup_calls": 154,
+   "served_by_backup": 154,
+   "breaker_transitions": [],
+   "timeline_bin_s": 0.5,
+   "timeline_success": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ]
+  },
+  {
+   "scenario": "retries + fallback + breaker",
+   "requests": 400,
+   "success_rate": 1.0,
+   "success_rate_during_outage": 1.0,
+   "p50_ms": 80.5,
+   "p95_ms": 165.8,
+   "p99_ms": 249.6,
+   "primary_calls": 271,
+   "backup_calls": 170,
+   "served_by_backup": 170,
+   "breaker_transitions": [
+    [
+     3.14,
+     "open"
+    ],
+    [
+     4.16,
+     "half_open"
+    ],
+    [
+     4.17,
+     "open"
+    ],
+    [
+     5.18,
+     "half_open"
+    ],
+    [
+     5.19,
+     "open"
+    ],
+    [
+     6.21,
+     "half_open"
+    ],
+    [
+     6.22,
+     "open"
+    ],
+    [
+     7.23,
+     "half_open"
+    ],
+    [
+     7.26,
+     "closed"
+    ]
+   ],
+   "timeline_bin_s": 0.5,
+   "timeline_success": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ]
+  }
+ ]
+}
